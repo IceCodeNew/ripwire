@@ -172,8 +172,10 @@ root() { grep -o '<grep [^>]*>' | head -1; }
 printf 'int hlxpr = hlxp|hlxr;\n' > "$R/p.c"
 o="$( g --grep='hlxa|hlxb' | root )"
 # B1 reads the in-index count by its own name, ' hits=' — a bare 'hits="2"' also matches unindexed_hits="2" (CodeRabbit #973)
-b1_regex_reading(){ printf '%s' "$1" | grep -qF ' literal_hits="0"' && printf '%s' "$1" | grep -qF ' hits="2"'; }
-if b1_regex_reading "$o"; then ok "B1 a|b with no literal hit → its regex reading (literal_hits=0, both words hit)"; else no "B1 $o"; fi
+# #1203: the smart --grep folded (all-lowercase pattern), so its regex reading folds too and also matches the
+# case variants in the fixture (HlxBase, HlxAlias, …): 5 rows where the sensitive reading answers 2.
+b1_regex_reading(){ printf '%s' "$1" | grep -qF ' literal_hits="0"' && printf '%s' "$1" | grep -qF ' hits="5"'; }
+if b1_regex_reading "$o"; then ok "B1 a|b with no literal hit → its folded regex reading (literal_hits=0, 5 rows incl. case variants)"; else no "B1 $o"; fi
 b1_near='<grep pattern="hlxa|hlxb" literal_hits="0" hits="0" unindexed_hits="2"'
 if b1_regex_reading "$b1_near"; then no "B1 premise: the predicate reads unindexed_hits=\"2\" as the in-index count: $b1_near"
 else ok "B1 premise: the predicate refuses a near-miss root whose 2 is unindexed_hits= (hits=\"0\")"; fi
