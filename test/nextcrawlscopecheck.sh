@@ -239,7 +239,12 @@ def runin(d, argv):
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIPWIRE_")}
     env.update(HOME=os.path.join(WORK, "home"), TMPDIR=os.path.join(WORK, "tmp") + "/")
     p = subprocess.run([BIN.encode(), d.encode(), b"--no-cache"] + list(argv), cwd=d, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=600)
-    return p.returncode, p.stdout.decode("utf8", "replace"), p.stderr.decode("utf8", "replace")
+    # STRICT: a replacement decode would repair invalid UTF-8 before the JSON arm could judge it (review finding)
+    try:
+        out = p.stdout.decode("utf8")
+    except UnicodeDecodeError as e:
+        raise AssertionError("stdout is not valid UTF-8 (byte at %s): %s" % (e.start, p.stdout[max(0, e.start-20):e.start+20]))
+    return p.returncode, out, p.stderr.decode("utf8", "replace")
 HUB = hubcorpus()
 rc, clean_xml, _ = runin(HUB, ["--impact=sink"])
 rc2, lossy_xml, _ = runin(HUB, [b"--impact=sink", b"--exclude=bad\xff"])   # a RAW byte: chr(0xff) would encode to valid UTF-8

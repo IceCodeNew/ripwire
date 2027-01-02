@@ -106,19 +106,10 @@ inline std::string nextFieldJson( std::string_view invocation, std::string_view 
     std::string a = ",\"";
     a += key;
     a += "\":\"";
-    for( const char c : invocation )
-    {
-        switch( c )
-        {
-            case '"':  a += "\\\""; break;
-            case '\\': a += "\\\\"; break;
-            case '\n': a += "\\n";  break;
-            case '\t': a += "\\t";  break;
-            default:
-                if( static_cast<unsigned char>( c ) < 0x20 ) { a += ' '; } else { a += c; }
-                break;
-        }
-    }
+    // #1202: the JSON twin goes through the validating escaper (the kinds_next= branch already does). The
+    // hand-rolled loop below copied high bytes unchanged, so an --exclude with an invalid UTF-8 byte put raw
+    // 0xFF into the payload and strict JSON consumers rejected it.
+    a += jsonesc::escapeMcp( invocation );
     a += "\"";
     return a;
 }
