@@ -287,6 +287,32 @@ inline bool plainWordAnchors( const IngestResult& ing, std::string_view w )
     const std::string_view rel = rootRelPath( ing, f );
     return tierLabelOf( rel ).empty() && pathTierOf( rel ) != PathTier::TestOrBench;   // pathTierOf also counts bench/fixture/testdata
 }
+// #1204: the plain-word half of the anchor resolution, split out of resolveFileAnchors so its branch count
+// stays where it was (the walk adds four conditions of its own). A plain word anchors only a UNIQUE SOURCE-tier
+// stem (plainWordAnchors). The 8-character floor is a heuristic, not a rule: it keeps `quality` (7), `version`
+// (7), `writes` (6), `lists` (5) and `check` (5) off the file page, and this tree still has longer English words
+// that are unique source stems (`platform`, `ensemble`, `readability`, `columnar`), which the length cannot
+// separate from a real file reference. The hyphen/snake tokens extractStemTokens yields keep their own rule.
+inline void appendPlainWordStems( const IngestResult& ing, std::string_view task, std::vector<std::string_view>& stemWords )
+{
+    for( const std::string_view raw : splitRouteWords( task ) )
+    {
+        const std::string_view w = filepage::trimWordPunct( raw );
+        if( w.size() < 8 || w.size() > 200 || isRouteStopword( routeLower( w ) ) || filepage::isFileNoun( routeLower( w ) ) )
+        {
+            continue;
+        }
+        if( !plainWordAnchors( ing, w ) )
+        {
+            continue;
+        }
+        if( std::find( stemWords.begin(), stemWords.end(), w ) == stemWords.end() )
+        {
+            stemWords.push_back( w );
+        }
+    }
+}
+
 // `plainStems`: whether a PLAIN word may anchor a file stem (#1204). Off by default and on only for the two
 // callers that serve a file-shaped subject (`renderForFilePage`, `applyFileSubjectLift`): `renderForUnusedTable`
 // asks a different question ("which symbols are unused in <subject>"), where a plain word matching a source stem
@@ -303,26 +329,8 @@ inline std::vector<FileAnchor> resolveFileAnchors( const IngestResult& ing, std:
     }
     std::vector<std::string_view> stemWords = mention_detail::extractStemTokens( task );
     if( plainStems )
-    for( const std::string_view raw : splitRouteWords( task ) )
     {
-        const std::string_view w = filepage::trimWordPunct( raw );
-        if( w.size() < 8 || w.size() > 200 || isRouteStopword( routeLower( w ) ) || filepage::isFileNoun( routeLower( w ) ) )
-        {
-            continue;
-        }
-        // #1204: a plain word anchors only a UNIQUE SOURCE-tier stem (plainWordAnchors). The 8-character
-        // floor is a heuristic, not a rule: it keeps `quality` (7), `version` (7), `writes` (6), `lists` (5)
-        // and `check` (5) off the file page, and this tree still has longer English words that are unique
-        // source stems (`platform`, `ensemble`, `readability`, `columnar`), which the length cannot separate
-        // from a real file reference. The hyphen/snake tokens extractStemTokens yields keep their own rule.
-        if( !plainWordAnchors( ing, w ) )
-        {
-            continue;
-        }
-        if( std::find( stemWords.begin(), stemWords.end(), w ) == stemWords.end() )
-        {
-            stemWords.push_back( w );
-        }
+        appendPlainWordStems( ing, task, stemWords );
     }
     for( const std::string_view w : stemWords )
     {
