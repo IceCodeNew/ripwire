@@ -1332,6 +1332,17 @@ inline std::string grepOccJson( std::uint32_t occ )
 
 // The root's next for this literal-only verb: the CLI grepRootNext twin. A regex-shaped pattern → the regex run first
 // (when the regex verb accepts it), else the caller's three-way rule.
+// #1203: the --case= a continuation that switches to --regex must carry: the explicit mode when one was given,
+// else --case=insensitive when the literal scan folded (a --regex run defaults to case-sensitive).
+inline std::string grepRegexCaseFlag( std::string_view grepCase, bool caseFold )
+{
+    if( !grepCase.empty() && grepCase != "smart" )
+    {
+        return " " + nextFlag( "--case=", grepCase );
+    }
+    return caseFold ? " " + nextFlag( "--case=", "insensitive" ) : std::string();
+}
+
 template <class FallbackFn>
 inline std::string grepMetaNextOr( std::string_view pattern, FallbackFn&& fallback, std::string_view caseFlag = {} )
 {
@@ -1461,8 +1472,7 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
     const std::string          caseFlag  = ( grepCase.empty() || grepCase == "smart" ) ? std::string() : " " + nextFlag( "--case=", grepCase );
     // #1203: a continuation that switches to --regex (case-sensitive by default) has to carry the fold a smart
     // --grep applied, or it reads a different set of rows; the CLI's grepCaseNextFlagForRegex twin.
-    const std::string          regexCaseFlag = !grepCase.empty() && grepCase != "smart" ? caseFlag
-                                               : ( caseFold ? " " + nextFlag( "--case=", "insensitive" ) : std::string() );
+    const std::string          regexCaseFlag = grepRegexCaseFlag( grepCase, caseFold );
     // R-H span tiers: the SAME filter, in the SAME position (after collection), as the CLI verb applies —
     // search.h owns the policy precisely so these two surfaces cannot answer differently. `grepInMode` is
     // the MCP `in` argument (the CLI --grep-in twin): the escape hatch has to exist here too, because an
