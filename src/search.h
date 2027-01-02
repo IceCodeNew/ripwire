@@ -2675,18 +2675,96 @@ struct GrepTermFileRead
     std::string              key;
     bool                     readable = false;
     bool                     fileOk   = true;
+    bool                     bounded  = false;   // over the whole-read ceiling: read in pieces, never held whole
+    // LINE scope on a bounded file: the verdicts of the lines this file's rows asked about, keyed by line
+    std::vector<std::pair<std::uint32_t, bool>> boundedLineVerdicts;
 
-    void load( const std::string& nextKey, std::span<const GrepTerm> terms, GrepScope scope, bool caseFold )
+    void load( const std::string& nextKey, std::span<const GrepTerm> terms, GrepScope scope, bool caseFold,
+               const std::vector<std::uint32_t>& wantedLines = {} )
     {
         if( nextKey == key )
         {
             return;
         }
-        key = nextKey;
+        key          = nextKey;
+        bounded      = false;
+        boundedLineVerdicts.clear();
+        readable     = false;
+        fileOk       = true;
+        text.clear();
+        lineStarts.clear();
+        // A file over the aux scan's own ceiling is read in line-aligned pieces here too: the scan that produced
+        // these rows never held it whole, and a filter that did would be the one place the ceiling is broken.
+        const std::optional<pathguard::RegularFileStream> stream = pathguard::openRegularFileNoFollow( key );
+        if( !stream )
+        {
+            return;
+        }
+        if( stream->size > std::uint64_t( kPieceBytes ) )
+        {
+            bounded  = true;
+            readable = true;
+            std::string window;
+            // FILE scope needs one verdict for the WHOLE file, so each term's presence ACCUMULATES across the
+            // pieces: a term that is missing from one piece is not missing from the file.
+            std::vector<bool> termSeen( terms.size(), false );
+            const PieceRead read = readInPieces( std::size_t( stream->size ), [ & ]( char* dst, std::size_t n ) { return stream->read( dst, n ); }, window,
+                                                 [ & ]( const BlobPiece& piece )
+            {
+                const std::string_view bytes = piece.bytes;
+                if( scope == GrepScope::File )
+                {
+                    // a term may straddle a cut: the piece carries the previous piece's overlap, so a term up to
+                    // kPieceOverlapBytes long is still seen whole
+                    for( std::size_t t = 0; t < terms.size(); ++t )
+                    {
+                        if( termSeen[t] )
+                        {
+                            continue;
+                        }
+                        termSeen[t] = ( caseFold && !terms[t].termLowered.empty() )
+                                        ? strkern::ciFindLiteral( bytes, terms[t].termLowered ) != std::string_view::npos
+                                        : bytes.find( terms[t].term ) != std::string_view::npos;
+                    }
+                    return;
+                }
+                // LINE scope: number the piece's lines and judge only the ones a row asked about
+                std::uint32_t line = piece.firstLine;
+                std::size_t   at   = 0;
+                while( at <= bytes.size() )
+                {
+                    const std::size_t nl = bytes.find( '\n', at );
+                    const std::size_t end = nl == std::string_view::npos ? bytes.size() : nl;
+                    if( std::find( wantedLines.begin(), wantedLines.end(), line ) != wantedLines.end() )
+                    {
+                        const bool ok = grepTextSatisfiesTerms( bytes.substr( at, end - at ), terms, caseFold );
+                        boundedLineVerdicts.emplace_back( line, ok );
+                    }
+                    if( nl == std::string_view::npos )
+                    {
+                        break;
+                    }
+                    at = nl + 1;
+                    ++line;
+                }
+            } );
+            (void)read;
+            if( scope == GrepScope::File )
+            {
+                fileOk = readable;
+                for( std::size_t t = 0; t < terms.size() && fileOk; ++t )
+                {
+                    if( termSeen[t] == terms[t].negated )   // required-but-absent, or forbidden-but-present
+                    {
+                        fileOk = false;
+                    }
+                }
+            }
+            return;
+        }
         std::optional<std::string> bytes = docparse::detail::readWholeFile( key );
         readable = bytes.has_value();
         text     = readable ? std::move( *bytes ) : std::string();
-        lineStarts.clear();
         lineStarts.push_back( 0 );
         for( std::size_t i = 0; i < text.size(); ++i )
         {
@@ -2705,7 +2783,30 @@ struct GrepTermFileRead
     // 512-byte display cap); a row past the file's line count is UNKNOWN, reported as false with *unknown set
     bool rowKept( std::uint32_t line, std::span<const GrepTerm> terms, GrepScope scope, bool caseFold, bool* unknown ) const
     {
-        if( !readable || line == 0 || line > lineStarts.size() )
+        if( !readable )
+        {
+            *unknown = true;
+            return false;
+        }
+        if( bounded )
+        {
+            // the file was read in pieces: a FILE verdict is already decided; a LINE verdict was recorded for the
+            // lines this file's rows asked about, and a line the pieces never produced is UNKNOWN
+            if( scope == GrepScope::File )
+            {
+                return fileOk;
+            }
+            for( const auto& [ rowLine, ok ] : boundedLineVerdicts )
+            {
+                if( rowLine == line )
+                {
+                    return ok;
+                }
+            }
+            *unknown = true;
+            return false;
+        }
+        if( line == 0 || line > lineStarts.size() )
         {
             *unknown = true;
             return false;
@@ -2730,24 +2831,43 @@ inline void grepApplyTermsToRows( std::vector<Row>& rows, std::span<const GrepTe
     kept.reserve( rows.size() );
     GrepTermFileRead file;
     std::string      lastUnknownKey;
-    for( const Row& row : rows )
+    // rows arrive grouped by file (both callers hand a path-then-line list), so one pass can tell the reader
+    // which lines this file's rows ask about — the bounded piece-wise path needs them up front.
+    for( std::size_t i = 0; i < rows.size(); )
     {
-        file.load( keyOf( row ), terms, scope, caseFold );
-        bool       unknown = false;
-        const bool ok      = file.rowKept( lineOf( row ), terms, scope, caseFold, &unknown );
-        if( unknown )
+        std::size_t groupEnd = i;
+        const std::string groupKey = keyOf( rows[i] );
+        while( groupEnd < rows.size() && keyOf( rows[groupEnd] ) == groupKey )
         {
-            // UNKNOWN: neither kept nor counted as a rejection. The counter is FILES (unreadableFiles), and the
-            // rows of one file arrive together, so the last key is enough to count a file once.
-            if( unreadOut != nullptr && keyOf( row ) != lastUnknownKey )
-            {
-                ++*unreadOut;
-                lastUnknownKey = keyOf( row );
-            }
-            continue;
+            ++groupEnd;
         }
-        if( ok ) { kept.push_back( row ); }
-        else     { suppressedOut += hitsOf( row ); }   // the counter's unit is raw HITS, not rows
+        std::vector<std::uint32_t> wantedLines;
+        wantedLines.reserve( groupEnd - i );
+        for( std::size_t j = i; j < groupEnd; ++j )
+        {
+            wantedLines.push_back( lineOf( rows[j] ) );
+        }
+        file.load( groupKey, terms, scope, caseFold, wantedLines );
+        for( std::size_t j = i; j < groupEnd; ++j )
+        {
+            const Row& row     = rows[j];
+            bool       unknown = false;
+            const bool ok      = file.rowKept( lineOf( row ), terms, scope, caseFold, &unknown );
+            if( unknown )
+            {
+                // UNKNOWN: neither kept nor counted as a rejection. The counter is FILES (unreadableFiles), and
+                // the rows of one file arrive together, so the last key counts a file once.
+                if( unreadOut != nullptr && keyOf( row ) != lastUnknownKey )
+                {
+                    ++*unreadOut;
+                    lastUnknownKey = keyOf( row );
+                }
+                continue;
+            }
+            if( ok ) { kept.push_back( row ); }
+            else     { suppressedOut += hitsOf( row ); }   // the counter's unit is raw HITS, not rows
+        }
+        i = groupEnd;
     }
     rows = std::move( kept );
 }
