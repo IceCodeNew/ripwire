@@ -181,7 +181,9 @@ if printf '%s' "$o" | grep -q 'complete='; then no "B2 the regex reading claims 
 o="$( g --grep='hlxp|hlxr' | root )"   # status: the answer root/legend text is the verdict; a refusal prints none and the arm FAILs
 if printf '%s' "$o" | grep -q 'pattern_meta="|"' && ! printf '%s' "$o" | grep -q 'literal_hits='; then ok "B1b a|b with a literal hit stays literal → pattern_meta=|"; else no "B1b $o"; fi
 # RE-PIN (NEXT-APOS-FINISH, 2026-11-15): next= pins read the raw ' (was &apos;): nextverb.h appendNextValueXml leaves ' raw in a "-delimited attribute
-if printf '%s' "$o" | grep -q "next=\"--regex='hlxp|hlxr'\""; then ok "B2b its next= is the regex verb on the pattern"; else no "B2b $o"; fi
+# #1203: the pattern is all lowercase, so --grep scanned FOLDED; --regex is case-sensitive by default, so the
+# continuation has to carry --case=insensitive or it reads a different set of rows
+if printf '%s' "$o" | grep -q "next=\"--regex='hlxp|hlxr' --case=insensitive\""; then ok "B2b its next= is the regex verb on the pattern, carrying the fold the literal scan applied"; else no "B2b $o"; fi
 o="$( g --regex='hlxa|hlxb' | root )"
 if printf '%s' "$o" | grep -q 'pattern_meta='; then no "B3 a regex answer carries pattern_meta: $o"; else ok "B3 a --regex answer carries no pattern_meta"; fi
 if printf '%s' "$o" | grep -q 'hits="2"'; then ok "B4 the named regex finds the two lines"; else no "B4 $o"; fi
