@@ -1332,6 +1332,14 @@ inline std::string grepOccJson( std::uint32_t occ )
 
 // The root's next for this literal-only verb: the CLI grepRootNext twin. A regex-shaped pattern → the regex run first
 // (when the regex verb accepts it), else the caller's three-way rule.
+// #1203: is the aux scan's result incomplete? The CLI twin's condition (a BINARY file is out of the scanning
+// semantics by design, so it must not raise the floor).
+inline bool grepAuxScanIncomplete( const GrepAuxCollection& aux )
+{
+    return aux.filesUnreadable > 0 || aux.oversizeUnread > 0 || aux.candidatesCapped || aux.degraded
+           || aux.regexAbandonedFiles > 0 || aux.regexLinesSkipped > 0 || aux.hitBudgetSpent();
+}
+
 // #1203: the --case= a continuation that switches to --regex must carry: the explicit mode when one was given,
 // else --case=insensitive when the literal scan folded (a --regex run defaults to case-sensitive).
 inline std::string grepRegexCaseFlag( std::string_view grepCase, bool caseFold )
@@ -1517,13 +1525,7 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
         const GrepAuxCollection foldedAux = grepCollectAux( ing.crawlSkips, pattern, /*regex=*/false, kDefaultMaxFileBytes,
                                                            kGrepScanStackBytes, ing.skippedOversize, /*caseFold=*/true );
         caseZeroUnindexed = foldedAux.hits.size();
-        // the aux half's own completeness — the CLI twin's condition (a BINARY file is out of the scanning
-        // semantics by design, so it must not raise the floor)
-        if( foldedAux.filesUnreadable > 0 || foldedAux.oversizeUnread > 0 || foldedAux.candidatesCapped || foldedAux.degraded
-            || foldedAux.regexAbandonedFiles > 0 || foldedAux.regexLinesSkipped > 0 || foldedAux.hitBudgetSpent() )
-        {
-            caseZeroFloor = true;
-        }
+        caseZeroFloor     = caseZeroFloor || grepAuxScanIncomplete( foldedAux );
         if( caseZeroHits == 0 && caseZeroUnindexed == 0 )
         {
             caseZeroFloor = false;   // nothing to floor: the CLI prints no attribute at all here
