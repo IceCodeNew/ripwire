@@ -1459,6 +1459,10 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
     const bool                 caseFold  = rw::grepCaseInsensitive( grepCase, pattern );   // #1203: smart at the default, as the CLI
     // #1203: the --case= a continuation replays — the CLI grepCaseNextFlag's twin (empty at the default).
     const std::string          caseFlag  = ( grepCase.empty() || grepCase == "smart" ) ? std::string() : " " + nextFlag( "--case=", grepCase );
+    // #1203: a continuation that switches to --regex (case-sensitive by default) has to carry the fold a smart
+    // --grep applied, or it reads a different set of rows; the CLI's grepCaseNextFlagForRegex twin.
+    const std::string          regexCaseFlag = !grepCase.empty() && grepCase != "smart" ? caseFlag
+                                               : ( caseFold ? " " + nextFlag( "--case=", "insensitive" ) : std::string() );
     // R-H span tiers: the SAME filter, in the SAME position (after collection), as the CLI verb applies —
     // search.h owns the policy precisely so these two surfaces cannot answer differently. `grepInMode` is
     // the MCP `in` argument (the CLI --grep-in twin): the escape hatch has to exist here too, because an
@@ -1606,7 +1610,7 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
                                          ? carrierNextJ
                                      : !collected.raw.empty() && grepPage.begin < collected.raw.size()
                                          ? nextFlag( "--at=", std::string( pathForJ( collected.raw[ grepPage.begin ].fileId ) ) + ":" + std::to_string( collected.raw[ grepPage.begin ].line ) )
-                                         : nextFlag( "--for=", pattern ); }, caseFlag ) )
+                                         : nextFlag( "--for=", pattern ); }, regexCaseFlag ) )
                     + tierKeys
                     // G4 (2026-08-15 harvest, report-ugrep §F6): the CLI's corpus_excluded=/corpus_oversize=
                     // twins — present only when non-zero, same condition as the CLI emitter.

@@ -631,8 +631,13 @@ std::string grepCaseZeroAttr( const rw::Config& cfg, const rw::IngestResult& ing
     // say so beside the number (the house counts_floor rule) rather than printing it as the folded answer's hits=.
     // `regexLinesSkipped` is the fourth cause: a line too long for the engine's stack was never searched, and it
     // does NOT set `degraded` (GrepCollection says nonzero makes hits= a floor), so it has to be read here.
+    // the aux half carries its own incomplete-scan states: unreadable, binary, cut short, a capped candidate list,
+    // a degraded compile, an abandoned regex, skipped lines and a spent hit budget
+    const bool auxFloor = foldedAux.filesUnreadable > 0 || foldedAux.filesSkippedBinary > 0 || foldedAux.filesSkippedOversize > 0
+                          || foldedAux.oversizeUnread > 0 || foldedAux.candidatesCapped || foldedAux.degraded
+                          || foldedAux.regexAbandonedFiles > 0 || foldedAux.regexLinesSkipped > 0 || foldedAux.hitBudgetSpent();
     const bool floor = folded.isBudgetReached || folded.unreadableFiles > 0 || folded.degraded || folded.regexLinesSkipped > 0
-                       || foldedAux.filesUnreadable > 0 || foldedAux.filesSkippedBinary > 0 || foldedAux.filesSkippedOversize > 0;
+                       || auxFloor;
     return ( foldedHits == 0 ? std::string() : " case_hits=\"" + std::to_string( foldedHits ) + "\"" )
            + ( foldedAuxHits == 0 ? std::string() : " case_hits_unindexed=\"" + std::to_string( foldedAuxHits ) + "\"" )
            + ( floor ? " case_hits_floor=\"1\"" : "" );
@@ -658,8 +663,6 @@ std::string grepCaseOnlyAttr( const rw::Config& cfg, const rw::IngestResult& ing
 
 // #1203: the full-legend clause for case_only=, present only on the folded answer that carries it.
 inline constexpr std::string_view kGrepCaseOnlyClause =
-    "case_hits_unindexed= (present when it is not zero) is the unindexed half of that folded reading: the rows the off-index "
-    "scan found, the same split unindexed_hits= makes against hits=. "
     "case_only= (a folded scan only, present when it is not zero) is how many of this answer's rows match ONLY through "
     "the fold: the pattern does not occur byte-exact on that row's line. case_only_unread=N names rows whose file could "
     "not be read back: those are UNKNOWN, never counted case-only, so case_only= is a floor when it is present. ";
@@ -667,7 +670,9 @@ inline constexpr std::string_view kGrepCaseOnlyClause =
 inline constexpr std::string_view kGrepCaseHitsClause =
     "case_hits= (present only on a zero-hit answer that compared case-sensitively) is how many lines the SAME pattern would "
     "match read case-insensitively, so the zero is about the letter case and not about the name. Re-run with "
-    "case=insensitive to see those rows; the count is lines, as hits= is. ";   // no leading dashes: this rides inside an XML comment
+    "case=insensitive to see those rows; the count is lines, as hits= is. case_hits_unindexed= (present when it is not "
+    "zero) is the off-index half of that folded reading — the rows the unindexed scan found, the same split unindexed_hits= "
+    "makes against hits=. ";   // no leading dashes: this rides inside an XML comment
 
 // The present-only legend clauses for honest-lex's two attributes (full legend; the compact one leans on the dict).
 // GREP-WHY: the full-legend clause for literal_hits=, present only on the answer that carries it (emitGrepReport).
@@ -711,13 +716,25 @@ inline std::string grepCaseNextFlag( const rw::Config& cfg )
     return cfg.grepCase.empty() || cfg.grepCase == "smart" ? std::string() : " " + rw::nextFlag( "--case=", cfg.grepCase );
 }
 
+// #1203: the same, but for a continuation that switches to `--regex` — which defaults to case-SENSITIVE, so a
+// smart `--grep` that folded must say so or the continuation reads a different set of rows. Only a folded run
+// needs the flag; a sensitive one is what `--regex` already does.
+inline std::string grepCaseNextFlagForRegex( const rw::Config& cfg, std::string_view pat )
+{
+    if( !cfg.grepCase.empty() && cfg.grepCase != "smart" )
+    {
+        return grepCaseNextFlag( cfg );
+    }
+    return rw::grepCaseInsensitive( cfg.grepCase, pat, cfg.grepRegex ) ? " " + rw::nextFlag( "--case=", "insensitive" ) : std::string();
+}
+
 template <class CarrierNextFn, class TopHitAtFn>
 std::string grepRootNext( const rw::Config& cfg, const std::string& pat, bool isCut, std::size_t pageEnd,
                           CarrierNextFn&& carrierNext, TopHitAtFn&& topHitAt )
 {
     if( const std::string metaRegex = cfg.grepRegex || rw::grepPatternMeta( pat ).empty() ? std::string() : rw::grepMetaRegex( pat ); !metaRegex.empty() )
     {
-        return rw::nextFlag( "--regex=", metaRegex ) + grepCaseNextFlag( cfg );
+        return rw::nextFlag( "--regex=", metaRegex ) + grepCaseNextFlagForRegex( cfg, pat );
     }
     if( isCut )
     {
