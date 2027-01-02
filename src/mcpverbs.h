@@ -1340,6 +1340,41 @@ inline bool grepAuxScanIncomplete( const GrepAuxCollection& aux )
            || aux.regexAbandonedFiles > 0 || aux.regexLinesSkipped > 0 || aux.hitBudgetSpent();
 }
 
+// #1203: the CLI grepCaseZeroAttr twin's result — the folded re-run's hits=, its off-index half, and whether
+// the count is a floor. Lifted out of grepHitsJson so that function's own branch count does not carry the probe.
+struct GrepZeroProbe
+{
+    std::size_t hits      = 0;
+    std::size_t unindexed = 0;
+    bool        floor     = false;
+};
+inline GrepZeroProbe grepZeroProbe( const IngestResult& ing, const std::string& pattern, const GrepCollection& collected,
+                                    const GrepAuxCollection& aux, GrepIn grepInMode, bool caseFold )
+{
+    GrepZeroProbe out;
+    if( !collected.raw.empty() || !aux.hits.empty() || pattern.empty() || caseFold )
+    {
+        return out;
+    }
+    GrepTierReport             probeTier;   // grepApplySpanTiers RESETS the report it is given: its own, not the answer's
+    const GrepCollection       folded = grepFoldLines( grepApplySpanTiers( ing, grepCollect( ing, pattern, /*regex=*/false, /*noPrefilter=*/true,
+                                                                                              kGrepScanStackBytes, /*caseFold=*/true ),
+                                                                                        grepInMode, probeTier, /*useMemo=*/true, pattern ) );
+    out.hits  = folded.raw.size();
+    out.floor = folded.isBudgetReached || folded.unreadableFiles > 0 || folded.degraded || folded.regexLinesSkipped > 0;
+    // the folded re-run also scans the unindexed files; its rows are unindexed_hits=, never hits=, so the CLI
+    // twin reports them in their own attribute and the probe must not read zero there either
+    const GrepAuxCollection foldedAux = grepCollectAux( ing.crawlSkips, pattern, /*regex=*/false, kDefaultMaxFileBytes,
+                                                       kGrepScanStackBytes, ing.skippedOversize, /*caseFold=*/true );
+    out.unindexed = foldedAux.hits.size();
+    out.floor     = out.floor || grepAuxScanIncomplete( foldedAux );
+    if( out.hits == 0 && out.unindexed == 0 )
+    {
+        out.floor = false;   // nothing to floor: the CLI prints no attribute at all here
+    }
+    return out;
+}
+
 // #1203: the --case= a continuation that switches to --regex must carry: the explicit mode when one was given,
 // else --case=insensitive when the literal scan folded (a --regex run defaults to case-sensitive).
 inline std::string grepRegexCaseFlag( std::string_view grepCase, bool caseFold )
@@ -1509,28 +1544,10 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
     const GrepAuxCollection aux = grepCollectAux( ing.crawlSkips, pattern, /*regex=*/false, kDefaultMaxFileBytes, kGrepScanStackBytes, ing.skippedOversize,
                                                   caseFold );   // #1203: the unindexed list reads under the same case mode
     // #1203: the CLI's case_hits= twin — the hits= the folded re-run answers (a zero-hit answer only).
-    std::size_t                caseZeroHits = 0;
-    std::size_t                caseZeroUnindexed = 0;   // #1203: the off-index half of that folded reading (CLI case_hits_unindexed=)
-    bool                       caseZeroFloor = false;   // #1203: the probe was cut, so its count is a floor (CLI twin)
-    if( collected.raw.empty() && aux.hits.empty() && !pattern.empty() && !caseFold )
-    {
-        GrepTierReport             probeTier;   // grepApplySpanTiers RESETS the report it is given: its own, not the answer's
-        const GrepCollection folded = grepFoldLines( grepApplySpanTiers( ing, grepCollect( ing, pattern, /*regex=*/false, /*noPrefilter=*/true,
-                                                                                              kGrepScanStackBytes, /*caseFold=*/true ),
-                                                                                        grepInMode, probeTier, /*useMemo=*/true, pattern ) );
-        caseZeroHits  = folded.raw.size();
-        caseZeroFloor = folded.isBudgetReached || folded.unreadableFiles > 0 || folded.degraded || folded.regexLinesSkipped > 0;
-        // #1203: the folded re-run also scans the unindexed files; its rows are unindexed_hits=, never hits=,
-        // so the CLI twin reports them in their own attribute and the probe must not read zero there either.
-        const GrepAuxCollection foldedAux = grepCollectAux( ing.crawlSkips, pattern, /*regex=*/false, kDefaultMaxFileBytes,
-                                                           kGrepScanStackBytes, ing.skippedOversize, /*caseFold=*/true );
-        caseZeroUnindexed = foldedAux.hits.size();
-        caseZeroFloor     = caseZeroFloor || grepAuxScanIncomplete( foldedAux );
-        if( caseZeroHits == 0 && caseZeroUnindexed == 0 )
-        {
-            caseZeroFloor = false;   // nothing to floor: the CLI prints no attribute at all here
-        }
-    }
+    const GrepZeroProbe        zeroProbe     = grepZeroProbe( ing, pattern, collected, aux, grepInMode, caseFold );
+    const std::size_t          caseZeroHits  = zeroProbe.hits;
+    const std::size_t          caseZeroUnindexed = zeroProbe.unindexed;   // CLI case_hits_unindexed=
+    const bool                 caseZeroFloor = zeroProbe.floor;
     // #1203: the CLI's case_only= twin — on a folded scan, how many rows match ONLY through the fold.
     std::uint32_t              caseOnlyRows   = 0;
     std::uint32_t              caseOnlyUnread = 0;
