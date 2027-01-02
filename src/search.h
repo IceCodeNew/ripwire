@@ -2676,8 +2676,137 @@ struct GrepTermFileRead
     bool                     readable = false;
     bool                     fileOk   = true;
     bool                     bounded  = false;   // over the whole-read ceiling: read in pieces, never held whole
-    // LINE scope on a bounded file: the verdicts of the lines this file's rows asked about, keyed by line
+    // LINE scope on a bounded file: one verdict per wanted line, kept SORTED so a lookup is a binary search
     std::vector<std::pair<std::uint32_t, bool>> boundedLineVerdicts;
+
+    // the longest term decides how much of the previous piece a term may still need across a cut
+    static std::size_t longestTermBytes( std::span<const GrepTerm> terms )
+    {
+        std::size_t n = 0;
+        for( const GrepTerm& t : terms )
+        {
+            n = std::max( n, t.term.size() );
+        }
+        return n;
+    }
+
+    void loadBounded( const pathguard::RegularFileStream& stream, std::span<const GrepTerm> terms, GrepScope scope, bool caseFold,
+                      const std::vector<std::uint32_t>& wantedLines )
+    {
+        // FILE scope: a term may straddle ANY cut — readInPieces re-serves an overlap only when it cuts inside
+        // one long line, so a term holding a newline (or one longer than the overlap) can be split with nothing
+        // carried. Keep the tail of what was seen and search it together with the next piece's head.
+        const std::size_t overlap = longestTermBytes( terms );
+        std::string       tail;
+        std::vector<bool> termSeen( terms.size(), false );
+        // LINE scope: one logical line at a time. A line that continues into the next piece keeps accumulating
+        // term presence, and a verdict is recorded only when the line ENDS — never per fragment.
+        std::uint32_t     curLine = 0;
+        std::vector<bool> curSeen( terms.size(), false );
+        std::vector<std::uint32_t> wanted = wantedLines;
+        std::sort( wanted.begin(), wanted.end() );
+        const auto isWanted = [ & ]( std::uint32_t ln )
+        {
+            return std::binary_search( wanted.begin(), wanted.end(), ln );
+        };
+        const auto accumTerms = [ & ]( std::vector<bool>& seen, std::string_view seg )
+        {
+            for( std::size_t t = 0; t < terms.size(); ++t )
+            {
+                if( seen[t] )
+                {
+                    continue;
+                }
+                seen[t] = ( caseFold && !terms[t].termLowered.empty() )
+                            ? strkern::ciFindLiteral( seg, terms[t].termLowered ) != std::string_view::npos
+                            : seg.find( terms[t].term ) != std::string_view::npos;
+            }
+        };
+        const auto termsSatisfied = [ & ]( const std::vector<bool>& seen )
+        {
+            for( std::size_t t = 0; t < terms.size(); ++t )
+            {
+                if( seen[t] == terms[t].negated )   // required-but-absent, or forbidden-but-present
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::string searchBuf;
+        const PieceRead read = readInPieces( std::size_t( stream.size ), [ & ]( char* dst, std::size_t n ) { return stream.read( dst, n ); }, searchBuf,
+                                             [ & ]( const BlobPiece& piece )
+        {
+            const std::string_view bytes = piece.bytes;
+            if( scope == GrepScope::File )
+            {
+                std::string_view fresh = bytes;
+                if( piece.carried > 0 && fresh.size() > piece.carried )
+                {
+                    fresh = fresh.substr( piece.carried );   // the overlap is already in `tail`
+                }
+                const std::string joined = tail + std::string( fresh );
+                accumTerms( termSeen, joined );
+                tail = joined.size() > overlap ? joined.substr( joined.size() - overlap ) : joined;
+                return;
+            }
+            std::size_t   at     = 0;
+            std::uint32_t lineNo = piece.firstLine;
+            if( !piece.midLine )
+            {
+                curLine = 0;   // a fresh logical line starts with this piece
+            }
+            while( at < bytes.size() )
+            {
+                const std::size_t nl  = bytes.find( '\n', at );
+                const std::size_t end = nl == std::string_view::npos ? bytes.size() : nl;
+                std::string_view  seg = bytes.substr( at, end - at );
+                if( at == 0 && piece.carried > 0 && seg.size() > piece.carried )
+                {
+                    seg = seg.substr( piece.carried );   // the previous piece already counted these bytes
+                }
+                if( curLine == 0 )
+                {
+                    curLine = lineNo;
+                    std::fill( curSeen.begin(), curSeen.end(), false );
+                }
+                if( isWanted( curLine ) )
+                {
+                    accumTerms( curSeen, seg );
+                }
+                if( nl == std::string_view::npos )
+                {
+                    if( piece.last && curLine != 0 )
+                    {
+                        boundedLineVerdicts.emplace_back( curLine, termsSatisfied( curSeen ) );
+                        curLine = 0;
+                    }
+                    break;   // a line without its newline continues into the next piece
+                }
+                if( curLine != 0 )
+                {
+                    boundedLineVerdicts.emplace_back( curLine, termsSatisfied( curSeen ) );
+                    curLine = 0;
+                }
+                at = nl + 1;
+                ++lineNo;
+            }
+        } );
+        // A short read or a binary probe means part of the file was never seen: that is UNKNOWN, not "absent".
+        if( read != PieceRead::Text || stream.grewPastSize() )
+        {
+            readable = false;
+            boundedLineVerdicts.clear();
+            return;
+        }
+        bounded  = true;
+        readable = true;
+        if( scope == GrepScope::File )
+        {
+            fileOk = termsSatisfied( termSeen );
+        }
+        std::sort( boundedLineVerdicts.begin(), boundedLineVerdicts.end() );
+    }
 
     void load( const std::string& nextKey, std::span<const GrepTerm> terms, GrepScope scope, bool caseFold,
                const std::vector<std::uint32_t>& wantedLines = {} )
@@ -2702,64 +2831,7 @@ struct GrepTermFileRead
         }
         if( stream->size > std::uint64_t( kPieceBytes ) )
         {
-            bounded  = true;
-            readable = true;
-            std::string window;
-            // FILE scope needs one verdict for the WHOLE file, so each term's presence ACCUMULATES across the
-            // pieces: a term that is missing from one piece is not missing from the file.
-            std::vector<bool> termSeen( terms.size(), false );
-            const PieceRead read = readInPieces( std::size_t( stream->size ), [ & ]( char* dst, std::size_t n ) { return stream->read( dst, n ); }, window,
-                                                 [ & ]( const BlobPiece& piece )
-            {
-                const std::string_view bytes = piece.bytes;
-                if( scope == GrepScope::File )
-                {
-                    // a term may straddle a cut: the piece carries the previous piece's overlap, so a term up to
-                    // kPieceOverlapBytes long is still seen whole
-                    for( std::size_t t = 0; t < terms.size(); ++t )
-                    {
-                        if( termSeen[t] )
-                        {
-                            continue;
-                        }
-                        termSeen[t] = ( caseFold && !terms[t].termLowered.empty() )
-                                        ? strkern::ciFindLiteral( bytes, terms[t].termLowered ) != std::string_view::npos
-                                        : bytes.find( terms[t].term ) != std::string_view::npos;
-                    }
-                    return;
-                }
-                // LINE scope: number the piece's lines and judge only the ones a row asked about
-                std::uint32_t line = piece.firstLine;
-                std::size_t   at   = 0;
-                while( at <= bytes.size() )
-                {
-                    const std::size_t nl = bytes.find( '\n', at );
-                    const std::size_t end = nl == std::string_view::npos ? bytes.size() : nl;
-                    if( std::find( wantedLines.begin(), wantedLines.end(), line ) != wantedLines.end() )
-                    {
-                        const bool ok = grepTextSatisfiesTerms( bytes.substr( at, end - at ), terms, caseFold );
-                        boundedLineVerdicts.emplace_back( line, ok );
-                    }
-                    if( nl == std::string_view::npos )
-                    {
-                        break;
-                    }
-                    at = nl + 1;
-                    ++line;
-                }
-            } );
-            (void)read;
-            if( scope == GrepScope::File )
-            {
-                fileOk = readable;
-                for( std::size_t t = 0; t < terms.size() && fileOk; ++t )
-                {
-                    if( termSeen[t] == terms[t].negated )   // required-but-absent, or forbidden-but-present
-                    {
-                        fileOk = false;
-                    }
-                }
-            }
+            loadBounded( *stream, terms, scope, caseFold, wantedLines );
             return;
         }
         std::optional<std::string> bytes = docparse::detail::readWholeFile( key );
@@ -2790,20 +2862,17 @@ struct GrepTermFileRead
         }
         if( bounded )
         {
-            // the file was read in pieces: a FILE verdict is already decided; a LINE verdict was recorded for the
-            // lines this file's rows asked about, and a line the pieces never produced is UNKNOWN
             if( scope == GrepScope::File )
             {
                 return fileOk;
             }
-            for( const auto& [ rowLine, ok ] : boundedLineVerdicts )
+            const auto it = std::lower_bound( boundedLineVerdicts.begin(), boundedLineVerdicts.end(), line,
+                                              []( const std::pair<std::uint32_t, bool>& v, std::uint32_t ln ) { return v.first < ln; } );
+            if( it != boundedLineVerdicts.end() && it->first == line )
             {
-                if( rowLine == line )
-                {
-                    return ok;
-                }
+                return it->second;
             }
-            *unknown = true;
+            *unknown = true;   // a line the pieces never produced: UNKNOWN, never "absent"
             return false;
         }
         if( line == 0 || line > lineStarts.size() )
