@@ -1774,11 +1774,17 @@ int emitGrepAnswer( const MainDispatch& d, const rw::Config& cfg, const GrepScan
 
 // The answer for `pattern`: another reading of d.cfg's zero-hit literal, run as a regex (`phases`: its scan when one was run).
 // Config::grep is a view, so `pattern` owns the bytes for the call.
-int emitGrepOtherReading( const MainDispatch& d, const std::string& pattern, const GrepScanPhases* phases, GrepZeroReading reading )
+int emitGrepOtherReading( const MainDispatch& d, const std::string& pattern, const GrepScanPhases* phases, GrepZeroReading reading,
+                          bool foldedLiteral = false )
 {
     rw::Config readingCfg = d.cfg;
     readingCfg.grepRegex  = true;
     readingCfg.grep       = pattern;
+    // #1203: a regex reading of a FOLDED literal keeps the fold; --regex's own default is case-sensitive
+    if( foldedLiteral && readingCfg.grepCase.empty() )
+    {
+        readingCfg.grepCase = "insensitive";
+    }
     return emitGrepAnswer( d, readingCfg, phases, reading );
 }
 
@@ -1854,8 +1860,15 @@ int emitGrepReport( const MainDispatch& d )
                          : emitGrepAnswer( d, cfg, literal, GrepZeroReading::None );
     }
     const std::string regexPattern = rw::grepMetaRegex( cfg.grep );
-    return regexPattern.empty() ? emitGrepAnswer( d, cfg, literal, GrepZeroReading::None )
-                                : emitGrepOtherReading( d, regexPattern, nullptr, GrepZeroReading::Regex );
+    if( regexPattern.empty() )
+    {
+        return emitGrepAnswer( d, cfg, literal, GrepZeroReading::None );
+    }
+    // #1203: --regex is case-sensitive by default while the smart --grep that fell through here folded, so the
+    // regex reading has to say so or it answers a different set of rows (`--grep='pageoffset|other'` missed
+    // pageOffset). The reading's own cfg carries the fold.
+    const bool foldedLiteral = rw::grepCaseInsensitive( cfg.grepCase, cfg.grep, cfg.grepRegex );
+    return emitGrepOtherReading( d, regexPattern, nullptr, GrepZeroReading::Regex, foldedLiteral );
 }
 
 std::optional<int> runGrep( const MainDispatch& d )
