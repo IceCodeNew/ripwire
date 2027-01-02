@@ -618,9 +618,11 @@ std::string grepCaseZeroAttr( const rw::Config& cfg, const rw::IngestResult& ing
     if( !terms.empty() )
     {
         std::uint32_t auxSuppressed = 0;
+        std::uint32_t auxUnread     = 0;
         foldedAux = rw::grepApplyBooleanTermsAux( std::move( foldedAux ), std::span<const rw::GrepTerm>( terms ),
                                                  cfg.grepScope == "file" ? rw::GrepScope::File : rw::GrepScope::Line, auxSuppressed,
-                                                 /*caseFold=*/true );
+                                                 /*caseFold=*/true, &auxUnread );
+        foldedAux.filesUnreadable += auxUnread;   // a failed reread is UNKNOWN, and the floor must say so
     }
     const std::size_t foldedAuxHits = foldedAux.hits.size();
     if( foldedHits == 0 && foldedAuxHits == 0 )
@@ -631,11 +633,12 @@ std::string grepCaseZeroAttr( const rw::Config& cfg, const rw::IngestResult& ing
     // say so beside the number (the house counts_floor rule) rather than printing it as the folded answer's hits=.
     // `regexLinesSkipped` is the fourth cause: a line too long for the engine's stack was never searched, and it
     // does NOT set `degraded` (GrepCollection says nonzero makes hits= a floor), so it has to be read here.
-    // the aux half carries its own incomplete-scan states: unreadable, binary, cut short, a capped candidate list,
-    // a degraded compile, an abandoned regex, skipped lines and a spent hit budget
-    const bool auxFloor = foldedAux.filesUnreadable > 0 || foldedAux.filesSkippedBinary > 0 || foldedAux.filesSkippedOversize > 0
-                          || foldedAux.oversizeUnread > 0 || foldedAux.candidatesCapped || foldedAux.degraded
-                          || foldedAux.regexAbandonedFiles > 0 || foldedAux.regexLinesSkipped > 0 || foldedAux.hitBudgetSpent();
+    // the aux half's own completeness: unreadable, cut short, a capped candidate list, a degraded compile, an
+    // abandoned regex, skipped lines and a spent hit budget. A BINARY file is not an incomplete scan — it is out
+    // of the scanning semantics by design, so it must not raise the floor.
+    const bool auxFloor = foldedAux.filesUnreadable > 0 || foldedAux.oversizeUnread > 0 || foldedAux.candidatesCapped
+                          || foldedAux.degraded || foldedAux.regexAbandonedFiles > 0 || foldedAux.regexLinesSkipped > 0
+                          || foldedAux.hitBudgetSpent();
     const bool floor = folded.isBudgetReached || folded.unreadableFiles > 0 || folded.degraded || folded.regexLinesSkipped > 0
                        || auxFloor;
     return ( foldedHits == 0 ? std::string() : " case_hits=\"" + std::to_string( foldedHits ) + "\"" )

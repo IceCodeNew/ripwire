@@ -1517,9 +1517,16 @@ inline std::string grepHitsJson( const std::string& root, const std::string& pat
         const GrepAuxCollection foldedAux = grepCollectAux( ing.crawlSkips, pattern, /*regex=*/false, kDefaultMaxFileBytes,
                                                            kGrepScanStackBytes, ing.skippedOversize, /*caseFold=*/true );
         caseZeroUnindexed = foldedAux.hits.size();
-        if( foldedAux.filesUnreadable > 0 || foldedAux.filesSkippedBinary > 0 || foldedAux.filesSkippedOversize > 0 )
+        // the aux half's own completeness — the CLI twin's condition (a BINARY file is out of the scanning
+        // semantics by design, so it must not raise the floor)
+        if( foldedAux.filesUnreadable > 0 || foldedAux.oversizeUnread > 0 || foldedAux.candidatesCapped || foldedAux.degraded
+            || foldedAux.regexAbandonedFiles > 0 || foldedAux.regexLinesSkipped > 0 || foldedAux.hitBudgetSpent() )
         {
             caseZeroFloor = true;
+        }
+        if( caseZeroHits == 0 && caseZeroUnindexed == 0 )
+        {
+            caseZeroFloor = false;   // nothing to floor: the CLI prints no attribute at all here
         }
     }
     // #1203: the CLI's case_only= twin — on a folded scan, how many rows match ONLY through the fold.
